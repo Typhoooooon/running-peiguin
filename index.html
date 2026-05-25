@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>冰原极速：小企鹅冲冲冲</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0e27;display:flex;justify-content:center;align-items:center;height:100vh;overflow:hidden}
+canvas{border-radius:12px;box-shadow:0 0 40px rgba(100,180,255,0.3)}
+</style>
+</head>
+<body>
+<canvas id="c" width="480" height="720"></canvas>
+<script>
+// ==================== 常量定义 ====================
+const W = 480, H = 720;
+const LANE_X  = [147, 240, 333];          // 三条赛道的 x 坐标
+const LANE_W  = 86;                        // 每条赛道宽度
+const GY      = 600;                       // 企鹅站立的地面 y 坐标
+const TILE_PX = 70;                        // 地面纹理每格像素高度
+
+// 速度系统：初速 105px/s，120秒（2分钟）线性加速至 3 倍
+const SPD_BASE = 105;
+const SPD_RAMP = 120;
+
+// 跳跃物理（海拔制）
+const GRAVITY  = 800;                      // 重力加速度 px/s²
+const JUMP_V   = 450;                      // 跳跃初速 px/s
+
+// 障碍物高度阈值：企鹅海拔超过该值即可安全跳过
+const OBS_HEIGHT = { gap: 15, snowball: 35, ice: 50, bear: 55 };
+
+// 道具参数
+const SHIELD_DURATION = 15;                // 护盾持续 15 秒
+const STAR_DURATION   = 10;                // 星星持续 10 秒（得分翻倍）
+const COIN_SCORE      = 50;                // 金币固定加分
+
+// 生成控制
+const MIN_GAP_SEC = 0.3;                   // 道具与障碍最小间距（秒）
+const OBS_TYPES   = ['ice','bear','snowball','gap'];
+const ITEM_TYPES  = ['coin','star'];  // 普通道具池（护盾单独定时生成）
+
+// ==================== 画布与上下文 ====================
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d');
+
+// ==================== 游戏状态 ====================
+let state = 'menu';   // 状态枚举: menu | play | pause | over
+let showHitboxes = true;  // 碰撞判定框显示开关
+let t0 = 0, elapsed = 0, speedMult = 1;
+let spawnCD = 0, itemCD = 0, shieldCD = 0;
+let obstacles = [], items = [], particles = [];
+let scrollY = 0;
+
+// ==================== 玩家数据 ====================
+const player = {
+  lane: 1, x: LANE_X[1], y: GY,
+  jumping: false,
+  z: 0,                                    // 海拔高度（0=地面）
+  vz: 0,                                   // 垂直速度
+  shield: 0,                               // 护盾剩余秒数（>0 时挡一次撞击后清零）
+  star: 0,                                 // 星星剩余秒数（>0 时得分翻倍）
+  score: 0
+};
+
+// ==================== 键盘输入 ====================
+const keys = {};
+document.addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if (e.key === ' ') e.preventDefault();   // 阻止空格滚动页面
+
+  // 菜单界面：空格开始游戏
+  if (state === 'menu' && e.key === ' ') { startGame(); return; }
+  // 结束界面：空格重新开始
+  if (state === 'over' && e.key === ' ') { startGame(); return; }
+
+  // 暂停/恢复（使用 P 或 Escape 键；设计文档要求"按右键暂停"，但右键已用于切换赛道，故改用标准暂停键）
+  if (e.key === 'p' || e.key === 'P' || e.key === 'Escape') {
+    if (state === 'play') { state = 'pause'; return; }
+    else if (state === 'pause') { state = 'play'; lastFrame = performance.now(); return; }
+  }
+  // 暂停界面也允许空格恢复
+  if (state === 'pause' && e.key === ' ') { state = 'play'; lastFrame = performance.now(); return; }
+
+  // 切换碰撞判定框显示（H 键）
+  if (e.key === 'h' || e.key === 'H') { showHitboxes = !showHitboxes; return; }
+
+  if (state !== 'play') return;
+
+  // 左右切换赛道
+  if (e.key === 'ArrowLeft' && player.lane > 0) {
+    player.lane--;
+    player.x = LANE_X[player.lane];
+  }
+  if (e.key === 'ArrowRight' && player.lane < 2) {
+    player.lane++;
+    player.x = LANE_X[player.lane];
+  }
+  // 空格跳跃
+  if (e.key === ' ' && !player.jumping) {
+    player.jumping = true;
+    player.vz = JUMP_V;
+    player.z  = 0;
+  }
+});
+document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+// ==================== 游戏流程控制 ====================
+
+// 开始/重置游戏
+function startGame() {
+  state = 'play';
+  t0 = performance.now();
+  elapsed = 0; speedMult = 1; spawnCD = 0; itemCD = 0; shieldCD = 5 + Math.random() * 5;
+  obstacles = []; items = []; particles = [];
+  player.lane = 1; player.x = LANE_X[1]; player.y = GY;
+  player.jumping = false; player.z = 0; player.vz = 0;
+  player.shield = 0; player.star = 0; player.score = 0;
+}
+
+// 游戏结束
+function gameOver() {
+  state = 'over';
+  spawnParticles(player.x, GY, '#f44', 20);
+}
+
+// ==================== 碰撞工具 ====================
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x &&
+         a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+// 获取障碍物碰撞盒
+function getObsHitbox(o) {
+  const cx = LANE_X[o.lane];
+  switch (o.type) {
+    case 'gap':      return { x: cx - 48, y: o.y - 12, w: 96, h: 12 };
+    case 'snowball': return { x: cx - 26, y: o.y - 30, w: 52, h: 30 };
+    default:         return { x: cx - 26, y: o.y - 44, w: 52, h: 44 }; // ice, bear
+  }
+}
+
+// 获取企鹅碰撞盒（y 固定在 GY，不随跳跃变化）
+function getPlayerHitbox() {
+  return { x: player.x - 18, y: GY - 20, w: 36, h: 40 };
+}
+
+// ==================== 生成逻辑 ====================
+
+// 生成障碍物（90秒后难度升级：数量增加、间距缩短）
+function spawnObstacle() {
+  let count;
+  if (elapsed >= 90) {
+    // 90秒后：60%双障碍, 35%三障碍, 5%单障碍
+    const r = Math.random();
+    if (r < 0.05)      count = 1;
+    else if (r < 0.40) count = 3;
+    else               count = 2;
+  } else {
+    count = Math.random() < 0.22 ? 2 : 1;
+  }
+
+  // 可用赛道随机打乱
+  const lanes = [0, 1, 2].sort(() => Math.random() - 0.5);
+  let spawned = 0;
+  for (let i = 0; i < lanes.length && spawned < count; i++) {
+    const lane = lanes[i];
+
+    // 检查与同赛道道具的距离，避免重叠
+    const minDist = SPD_BASE * speedMult * MIN_GAP_SEC;
+    const tooClose = items.some(it =>
+      it.lane === lane && Math.abs(it.y - (-90)) < minDist
+    );
+    if (tooClose) continue;
+
+    const type = OBS_TYPES[Math.floor(Math.random() * OBS_TYPES.length)];
+    obstacles.push({ type, lane, y: -90 });
+    spawned++;
+  }
+}
+
+// 生成道具
+function spawnItem() {
+  const type = ITEM_TYPES[Math.floor(Math.random() * ITEM_TYPES.length)];
+  const itemY = -60;
+  let lane = Math.floor(Math.random() * 3);
+
+  // 检查与同赛道障碍的距离，避免重叠
+  const minDist = SPD_BASE * speedMult * MIN_GAP_SEC;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const tooClose = obstacles.some(o =>
+      o.lane === lane && Math.abs(o.y - itemY) < minDist
+    );
+    if (!tooClose) break;
+    lane = (lane + 1) % 3;
+  }
+
+  items.push({ type, lane, y: itemY });
+}
+
+// ==================== 更新逻辑 ====================
+let lastFrame = 0;
+
+function update(now) {
+  if (state !== 'play') return;
+
+  const dt = Math.min((now - lastFrame) / 1000, 0.05); // 防止大帧跳跃
+  lastFrame = now;
+  elapsed = (now - t0) / 1000;
+
+  // 速度递增：2 分钟线性加速至 3 倍
+  speedMult = 1 + 2 * Math.min(elapsed / SPD_RAMP, 1);
+  const spd = SPD_BASE * speedMult;
+
+  // 跳跃物理（海拔制）
+  if (player.jumping) {
+    player.vz -= GRAVITY * dt;             // 重力减速
+    player.z  += player.vz * dt;           // 更新海拔
+    if (player.z <= 0) {                   // 落地
+      player.z = 0;
+      player.vz = 0;
+      player.jumping = false;
+    }
+  }
+
+  // 道具倒计时
+  if (player.shield > 0) player.shield -= dt;
+  if (player.star   > 0) player.star   -= dt;
+
+  // 分数计算（星星效果期间翻倍）
+  const scoreRate = player.star > 0 ? 2 : 1;
+  player.score += spd * dt * 0.1 * scoreRate;
+
+  // 地面滚动
+  scrollY = (scrollY + spd * dt) % TILE_PX;
+
+  // 障碍生成（90秒后间距缩短至0.75秒）
+  spawnCD -= dt;
+  if (spawnCD <= 0) {
+    spawnObstacle();
+    if (elapsed >= 90) {
+      spawnCD = 0.75;                      // 90秒后固定0.75秒间隔
+    } else {
+      spawnCD = Math.max(1.0, (2.8 - speedMult * 0.25) / speedMult);
+    }
+  }
+
+  // 普通道具生成（金币、星星）
+  itemCD -= dt;
+  if (itemCD <= 0) {
+    spawnItem();
+    itemCD = 2.5 + Math.random() * 2;
+  }
+
+  // 护盾单独定时生成（10-15秒随机间隔）
+  shieldCD -= dt;
+  if (shieldCD <= 0) {
+    const lane = Math.floor(Math.random() * 3);
+    items.push({ type: 'shield', lane, y: -60 });
+    shieldCD = 10 + Math.random() * 5;
+  }
+
+  // 移动障碍
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    obstacles[i].y += spd * dt;
+    if (obstacles[i].y > H + 60) obstacles.splice(i, 1);
+  }
+
+  // 移动道具
+  for (let i = items.length - 1; i >= 0; i--) {
+    items[i].y += spd * dt;
+    if (items[i].y > H + 60) items.splice(i, 1);
+  }
+
+  // 边缘掉落检测：企鹅 x 坐标超出赛道范围即失败
+  const trackLeft  = LANE_X[0] - LANE_W / 2 - 10;
+  const trackRight = LANE_X[2] + LANE_W / 2 + 10;
+  if (player.x < trackLeft || player.x > trackRight) {
+    gameOver();
+    return;
+  }
+
+  // 碰撞检测 —— 障碍物
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const o = obstacles[i];
+    if (o.lane !== player.lane) continue;  // 不同赛道，忽略
+
+    const oh = getObsHitbox(o);
+    const ph = getPlayerHitbox();
+    if (!rectsOverlap(ph, oh)) continue;   // 未碰撞
+
+    // 海拔判定：企鹅高度超过障碍高度则安全跳过
+    const obsH = OBS_HEIGHT[o.type] || 0;
+    if (player.z > obsH) continue;
+
+    // 有护盾：消耗护盾，摧毁障碍，不失败
+    if (player.shield > 0) {
+      player.shield = 0;
+      spawnParticles(player.x, GY, '#4af', 12);
+      obstacles.splice(i, 1);
+    } else {
+      // 无护盾：游戏结束
+      gameOver();
+      return;
+    }
+  }
+
+  // 碰撞检测 —— 道具
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.lane !== player.lane) continue;
+    const ix = LANE_X[it.lane];
+    const dx = Math.abs(player.x - ix);
+    const dy = Math.abs(GY - it.y);
+    if (dx < 36 && dy < 36) {
+      collectItem(it);
+      items.splice(i, 1);
+    }
+  }
+
+  // 更新粒子
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// 收集道具
+function collectItem(it) {
+  switch (it.type) {
+    case 'coin':
+      // 金币：增加固定得分
+      player.score += COIN_SCORE;
+      spawnParticles(player.x, GY, '#ffd700', 8);
+      break;
+    case 'shield':
+      // 护盾：持续 15 秒，期间挡一次撞击后消失
+      player.shield = SHIELD_DURATION;
+      spawnParticles(player.x, GY, '#4af', 8);
+      break;
+    case 'star':
+      // 星星：10 秒内得分翻倍
+      player.star = STAR_DURATION;
+      spawnParticles(player.x, GY, '#ff0', 8);
+      break;
+  }
+}
+
+// 生成粒子特效
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 60 + Math.random() * 120;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: 0.4 + Math.random() * 0.3,
+      color, size: 2 + Math.random() * 3
+    });
+  }
+}
+
+// ==================== 碰撞判定点可视化 ====================
+// 在企鹅腹部中心绘制判定点（碰撞盒中心，始终在 GY 位置）
+function drawHitboxes() {
+  const ph = getPlayerHitbox();
+  const cx = ph.x + ph.w / 2;   // 碰撞盒中心 x
+  const cy = ph.y + ph.h / 2;   // 碰撞盒中心 y (GY - 20 + 20 = GY，即腹部)
+
+  ctx.save();
+  // 外圈光晕
+  ctx.fillStyle = 'rgba(255,50,50,0.25)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+  ctx.fill();
+  // 核心红点
+  ctx.fillStyle = 'rgba(255,30,30,0.85)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+// ==================== 渲染函数 ====================
+
+function render() {
+  // 极光背景（所有状态都绘制）
+  drawBackground();
+
+  // 赛道
+  drawTrack();
+
+  // 菜单状态：只显示企鹅，不显示障碍和道具
+  if (state === 'menu') {
+    drawPlayer();
+    drawMenuOverlay();
+    return;
+  }
+
+  // 障碍物
+  obstacles.forEach(drawObstacle);
+
+  // 道具
+  items.forEach(drawItem);
+
+  // 企鹅
+  drawPlayer();
+
+  // 粒子
+  drawParticles();
+
+  // 碰撞判定框可视化（H 键开关）
+  if (showHitboxes) drawHitboxes();
+
+  // HUD
+  drawHUD();
+
+  // 暂停遮罩
+  if (state === 'pause') drawPauseOverlay();
+
+  // 结束遮罩
+  if (state === 'over') drawOverOverlay();
+}
+
+// -------------------- 背景 --------------------
+function drawBackground() {
+  // 深色渐变天空
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#0a0e27');
+  grad.addColorStop(0.4, '#0f1a3a');
+  grad.addColorStop(1, '#1a2850');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // 极光效果
+  const auroraT = elapsed * 0.3;
+  ctx.save();
+  ctx.globalAlpha = 0.15;
+  for (let i = 0; i < 3; i++) {
+    const y = 80 + i * 50 + Math.sin(auroraT + i) * 30;
+    const g = ctx.createRadialGradient(
+      W / 2 + Math.sin(auroraT * 0.7 + i * 2) * 100, y, 10,
+      W / 2, y, 200
+    );
+    const hue = (120 + i * 40 + auroraT * 20) % 360;
+    g.addColorStop(0, `hsla(${hue},80%,60%,0.5)`);
+    g.addColorStop(1, 'transparent');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, 300);
+  }
+  ctx.restore();
+
+  // 飘落雪花
+  ctx.save();
+  ctx.fillStyle = '#fff';
+  ctx.globalAlpha = 0.4;
+  const now = performance.now() / 1000;
+  for (let i = 0; i < 30; i++) {
+    const sx = (i * 97 + now * 20 * (i % 3 + 1)) % W;
+    const sy = (i * 61 + now * 40 * (i % 2 + 1)) % H;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1 + (i % 2), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// -------------------- 赛道 --------------------
+function drawTrack() {
+  // 赛道底色（半透明冰面）
+  ctx.fillStyle = 'rgba(20,30,60,0.6)';
+  ctx.fillRect(LANE_X[0] - LANE_W / 2, 0, LANE_W * 3 + 10, H);
+
+  // 赛道纵向分割线（虚线）
+  ctx.strokeStyle = 'rgba(100,180,255,0.3)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([20, 20]);
+  ctx.lineDashOffset = -scrollY;
+  for (let i = 0; i <= 3; i++) {
+    const lx = LANE_X[0] - LANE_W / 2 + i * LANE_W;
+    ctx.beginPath();
+    ctx.moveTo(lx, 0);
+    ctx.lineTo(lx, H);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // 横向雪地纹理线
+  ctx.strokeStyle = 'rgba(200,220,255,0.08)';
+  ctx.lineWidth = 1;
+  for (let y = -TILE_PX + scrollY; y < H; y += TILE_PX) {
+    ctx.beginPath();
+    ctx.moveTo(LANE_X[0] - LANE_W / 2, y);
+    ctx.lineTo(LANE_X[2] + LANE_W / 2, y);
+    ctx.stroke();
+  }
+}
+
+// -------------------- 障碍物 --------------------
+function drawObstacle(o) {
+  const cx = LANE_X[o.lane];
+  const cy = o.y;
+
+  ctx.save();
+  switch (o.type) {
+    case 'ice':
+      // 冰块：不规则多边形 + 高光
+      ctx.fillStyle = 'rgba(150,220,255,0.85)';
+      ctx.strokeStyle = '#8cf';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 44);
+      ctx.lineTo(cx + 22, cy - 22);
+      ctx.lineTo(cx + 22, cy);
+      ctx.lineTo(cx - 22, cy);
+      ctx.lineTo(cx - 22, cy - 22);
+      ctx.closePath();
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.4)';
+      ctx.fillRect(cx - 16, cy - 38, 10, 14);
+      break;
+
+    case 'bear':
+      // 北极熊：身体 + 头 + 耳朵 + 五官
+      ctx.fillStyle = '#e8e8f0';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 18, 22, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 40, 14, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(cx - 10, cy - 50, 5, 0, Math.PI * 2);
+      ctx.arc(cx + 10, cy - 50, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#222';
+      ctx.beginPath();
+      ctx.arc(cx - 5, cy - 42, 2, 0, Math.PI * 2);
+      ctx.arc(cx + 5, cy - 42, 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(cx, cy - 36, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+
+    case 'snowball':
+      // 雪球：圆形 + 阴影
+      ctx.fillStyle = '#f0f4ff';
+      ctx.strokeStyle = '#cde';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 15, 15, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = 'rgba(180,200,220,0.3)';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 6, 14, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+
+    case 'gap':
+      // 冰裂缝：锯齿线 + 深色填充
+      ctx.strokeStyle = '#2a3a6a';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(cx - 40, cy - 2);
+      ctx.lineTo(cx - 15, cy - 8);
+      ctx.lineTo(cx, cy - 2);
+      ctx.lineTo(cx + 15, cy - 10);
+      ctx.lineTo(cx + 40, cy - 2);
+      ctx.stroke();
+      ctx.fillStyle = '#0a0e27';
+      ctx.beginPath();
+      ctx.moveTo(cx - 40, cy);
+      ctx.lineTo(cx - 15, cy - 8);
+      ctx.lineTo(cx, cy - 2);
+      ctx.lineTo(cx + 15, cy - 10);
+      ctx.lineTo(cx + 40, cy);
+      ctx.closePath();
+      ctx.fill();
+      break;
+  }
+  ctx.restore();
+}
+
+// -------------------- 道具 --------------------
+function drawItem(it) {
+  const cx = LANE_X[it.lane];
+  const cy = it.y;
+  // 上下浮动动画
+  const bob = Math.sin(elapsed * 4 + it.y * 0.05) * 4;
+
+  ctx.save();
+  switch (it.type) {
+    case 'coin':
+      // 金币：金色椭圆 + ¥ 符号
+      ctx.fillStyle = '#ffd700';
+      ctx.strokeStyle = '#daa520';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + bob - 10, 12, 14, 0, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      // 高光
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.beginPath();
+      ctx.ellipse(cx - 4, cy + bob - 14, 4, 5, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      // ￥ 符号
+      ctx.fillStyle = '#b8860b';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('¥', cx, cy + bob - 9);
+      break;
+
+    case 'shield':
+      // 护盾：六边形盾牌
+      ctx.fillStyle = '#4af';
+      ctx.strokeStyle = '#28d';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + bob - 22);
+      ctx.lineTo(cx + 12, cy + bob - 14);
+      ctx.lineTo(cx + 10, cy + bob - 2);
+      ctx.lineTo(cx, cy + bob + 4);
+      ctx.lineTo(cx - 10, cy + bob - 2);
+      ctx.lineTo(cx - 12, cy + bob - 14);
+      ctx.closePath();
+      ctx.fill(); ctx.stroke();
+      break;
+
+    case 'star':
+      // 星星：五角星 + 光晕
+      ctx.fillStyle = '#ff0';
+      ctx.strokeStyle = '#fa0';
+      ctx.lineWidth = 2;
+      drawStar(cx, cy + bob - 12, 5, 12, 6);
+      ctx.fill(); ctx.stroke();
+      ctx.globalAlpha = 0.3;
+      ctx.fillStyle = '#ff0';
+      ctx.beginPath();
+      ctx.arc(cx, cy + bob - 12, 16, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+  }
+  ctx.restore();
+}
+
+// 绘制星形路径
+function drawStar(cx, cy, spikes, outerR, innerR) {
+  ctx.beginPath();
+  for (let i = 0; i < spikes * 2; i++) {
+    const r = i % 2 === 0 ? outerR : innerR;
+    const a = (i * Math.PI / spikes) - Math.PI / 2;
+    const x = cx + Math.cos(a) * r;
+    const y = cy + Math.sin(a) * r;
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+
+// -------------------- 企鹅 --------------------
+function drawPlayer() {
+  const drawX = player.x;
+  // 海拔越高，企鹅绘制位置越靠上
+  const drawY = GY - player.z;
+
+  // 跳跃时绘制地面椭圆阴影
+  if (player.z > 0) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.1, 0.35 - player.z * 0.002);
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.ellipse(drawX, GY + 18, 20 - player.z * 0.06, 6 - player.z * 0.02, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.save();
+
+  // 护盾光环
+  if (player.shield > 0) {
+    ctx.strokeStyle = `rgba(68,170,255,${0.4 + Math.sin(elapsed * 8) * 0.2})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(drawX, drawY - 10, 28, 32, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 星星加速光环
+  if (player.star > 0) {
+    ctx.strokeStyle = `rgba(255,255,0,${0.3 + Math.sin(elapsed * 10) * 0.15})`;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.lineDashOffset = -elapsed * 40;
+    ctx.beginPath();
+    ctx.ellipse(drawX, drawY - 10, 32, 36, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 脚掌
+  ctx.fillStyle = '#f90';
+  ctx.beginPath();
+  ctx.ellipse(drawX - 8, drawY + 16, 6, 3, -0.2, 0, Math.PI * 2);
+  ctx.ellipse(drawX + 8, drawY + 16, 6, 3, 0.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 身体
+  ctx.fillStyle = '#1a1a2e';
+  ctx.beginPath();
+  ctx.ellipse(drawX, drawY - 4, 18, 22, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 白色肚子
+  ctx.fillStyle = '#f0f0f8';
+  ctx.beginPath();
+  ctx.ellipse(drawX, drawY - 1, 12, 16, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 翅膀（跳跃时扇动）
+  const wingFlap = player.jumping ? Math.sin(elapsed * 12) * 8 : 0;
+  ctx.fillStyle = '#1a1a2e';
+  ctx.beginPath();
+  ctx.ellipse(drawX - 18, drawY - 2 + wingFlap, 6, 14, 0.3, 0, Math.PI * 2);
+  ctx.ellipse(drawX + 18, drawY - 2 - wingFlap, 6, 14, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 头部
+  ctx.fillStyle = '#1a1a2e';
+  ctx.beginPath();
+  ctx.arc(drawX, drawY - 22, 13, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 白色面部
+  ctx.fillStyle = '#f0f0f8';
+  ctx.beginPath();
+  ctx.ellipse(drawX, drawY - 20, 9, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 眼睛
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(drawX - 4, drawY - 22, 2.5, 0, Math.PI * 2);
+  ctx.arc(drawX + 4, drawY - 22, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 眼睛高光
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(drawX - 3, drawY - 23, 1, 0, Math.PI * 2);
+  ctx.arc(drawX + 5, drawY - 23, 1, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 嘴巴
+  ctx.fillStyle = '#f90';
+  ctx.beginPath();
+  ctx.moveTo(drawX, drawY - 17);
+  ctx.lineTo(drawX - 4, drawY - 13);
+  ctx.lineTo(drawX + 4, drawY - 13);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// -------------------- 粒子 --------------------
+function drawParticles() {
+  ctx.save();
+  particles.forEach(p => {
+    ctx.globalAlpha = p.life * 2;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.restore();
+}
+
+// -------------------- HUD --------------------
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px "Segoe UI",sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`分数: ${Math.floor(player.score)}`, 16, 34);
+
+  // 速度倍率
+  ctx.font = '14px "Segoe UI",sans-serif';
+  ctx.fillStyle = '#8af';
+  ctx.fillText(`${speedMult.toFixed(1)}x`, 16, 54);
+
+  // 道具状态图标
+  ctx.font = '14px sans-serif';
+  let iconY = 34;
+  if (player.shield > 0) {
+    ctx.fillStyle = '#4af';
+    ctx.fillText(`🛡 护盾 ${player.shield.toFixed(1)}s`, W - 110, iconY);
+    iconY += 22;
+  }
+  if (player.star > 0) {
+    ctx.fillStyle = '#ff0';
+    ctx.fillText(`⭐ 翻倍 ${player.star.toFixed(1)}s`, W - 110, iconY);
+    iconY += 22;
+  }
+
+  // 暂停提示
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('P 暂停', W - 16, H - 12);
+
+  ctx.restore();
+}
+
+// -------------------- 菜单遮罩 --------------------
+function drawMenuOverlay() {
+  const now = performance.now() / 1000;
+  ctx.save();
+
+  // 顶部半透明标题栏
+  const titleGrad = ctx.createLinearGradient(0, 100, 0, 280);
+  titleGrad.addColorStop(0, 'rgba(10,14,39,0.85)');
+  titleGrad.addColorStop(1, 'rgba(10,14,39,0)');
+  ctx.fillStyle = titleGrad;
+  ctx.fillRect(0, 100, W, 200);
+
+  // 游戏标题
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 34px "Segoe UI",sans-serif';
+  ctx.fillText('冰原极速', W / 2, 200);
+  ctx.font = '22px "Segoe UI",sans-serif';
+  ctx.fillStyle = '#8af';
+  ctx.fillText('小企鹅冲冲冲', W / 2, 238);
+
+  // 操作说明
+  ctx.font = '15px "Segoe UI",sans-serif';
+  ctx.fillStyle = '#ccc';
+  ctx.fillText('← →  切换赛道', W / 2, 340);
+  ctx.fillText('空格  跳跃躲避', W / 2, 366);
+  ctx.fillText('P    暂停游戏', W / 2, 392);
+
+  // 道具说明
+  ctx.font = '13px "Segoe UI",sans-serif';
+  ctx.fillStyle = '#aaa';
+  ctx.fillText('🪙 金币 +50分   🛡 护盾 15秒   ⭐ 得分翻倍 10秒', W / 2, 430);
+
+  // 闪烁的"按空格开始"
+  ctx.fillStyle = '#4af';
+  ctx.font = 'bold 18px "Segoe UI",sans-serif';
+  const pulse = 0.5 + Math.sin(now * 2.5) * 0.5;
+  ctx.globalAlpha = 0.5 + pulse * 0.5;
+  ctx.fillText('按 空格键 开始游戏', W / 2, 500);
+
+  ctx.restore();
+}
+
+// -------------------- 暂停遮罩 --------------------
+function drawPauseOverlay() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 36px "Segoe UI",sans-serif';
+  ctx.fillText('暂停中', W / 2, 320);
+
+  ctx.fillStyle = '#aaa';
+  ctx.font = '16px "Segoe UI",sans-serif';
+  ctx.fillText('按 P / 空格 继续游戏', W / 2, 370);
+
+  ctx.restore();
+}
+
+// -------------------- 结束遮罩 --------------------
+function drawOverOverlay() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#f55';
+  ctx.font = 'bold 36px "Segoe UI",sans-serif';
+  ctx.fillText('游戏结束', W / 2, 260);
+
+  ctx.fillStyle = '#fff';
+  ctx.font = '24px "Segoe UI",sans-serif';
+  ctx.fillText(`最终得分: ${Math.floor(player.score)}`, W / 2, 320);
+
+  ctx.font = '14px "Segoe UI",sans-serif';
+  ctx.fillStyle = '#aaa';
+  ctx.fillText(`存活 ${elapsed.toFixed(1)} 秒 | 最高速度 ${speedMult.toFixed(1)}x`, W / 2, 360);
+
+  ctx.fillStyle = '#4af';
+  ctx.font = '18px "Segoe UI",sans-serif';
+  const pulse = 0.5 + Math.sin(performance.now() / 1000 * 2.5) * 0.5;
+  ctx.globalAlpha = 0.5 + pulse * 0.5;
+  ctx.fillText('按 空格键 重新开始', W / 2, 420);
+
+  ctx.restore();
+}
+
+// ==================== 主循环 ====================
+function loop(now) {
+  requestAnimationFrame(loop);
+  update(now);
+  render();
+}
+
+lastFrame = performance.now();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
